@@ -29,7 +29,7 @@ const DELETE_REASONS = {
 };
 
 const FILLER_SLOT = "미집계"; // 불가피한 시간·타이머로 따로 측정하지 않은 시간: 공부량에서 제외
-const FILLER_COLOR = { bg:"#A89B8A", light:"#A89B8A40", text:"#715A46" };
+const FILLER_COLOR = { bg:"#D4D1CC", light:"#D4D1CC65", text:"#514E49" };
 const SUBJECT_COLORS = {
   "모의고사 국어 - 비문학": {bg:"#C5D4B5",light:"#C5D4B565",text:"#405435"},
   "모의고사 국어 - 문학": {bg:"#C5D4B5",light:"#C5D4B565",text:"#405435"},
@@ -2828,6 +2828,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
   const measured=recordedPlans(preview?{...data,timetable:{...data.timetable,[date]:displaySlots}}:data), measuredMap=new Map(measured.map(p=>[String(p.id),p]));
   const totalMins=calcMinutes(displaySlots,data);
   const subMins=calcSubjectMinutes(displaySlots,data);
+  const fillerMins=Object.values(displaySlots).filter(v=>slotSubject(v,metadata)===FILLER_SLOT).length*10;
   const dayPlans=(data.plans2||[]).filter(p=>p.date===date&&p.status!=="deletedLog").sort((a,b)=>a.subject.localeCompare(b.subject));
   const batchEligiblePlans=dayPlans.filter(p=>p.status!=="done");
   const selected=dayPlans.find(p=>String(p.id)===selectedId)||(!paintSubject?dayPlans[0]||null:null);
@@ -3131,10 +3132,11 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
               <option value="" disabled>목표 또는 과목 선택</option><optgroup label="오늘의 목표">{dayPlans.map(p=><option key={p.id} value={`p:${p.id}`}>{codeOf(p)} · {p.subject} · {p.content}</option>)}</optgroup>
               <optgroup label="계획 외 공부 / 미집계">{[...SUBJECTS,FILLER_SLOT].map(sub=><option key={sub} value={`s:${sub}`}>{sub}{sub===FILLER_SLOT?" (공부시간 제외)":" · 계획 외"}</option>)}</optgroup>
             </select>
+            <button type="button" aria-pressed={mode==="paint"&&paintSubject===FILLER_SLOT} title="공부 시간에 포함하지 않는 회색 기록" onClick={()=>{setSelectedId(null);setPaintSubject(FILLER_SLOT);setMode("paint");}} style={{...miniButton,flexShrink:0,background:mode==="paint"&&paintSubject===FILLER_SLOT?FILLER_COLOR.bg:"#FFFCF7",color:FILLER_COLOR.text,border:mode==="paint"&&paintSubject===FILLER_SLOT?"1px solid #514E49":"1px solid #D8C8B6"}}>미집계</button>
             {selected&&<button style={miniButton} onClick={()=>showDetail(selected)}>목표 상세</button>}
           </div>
           {dayPlans.length>0&&<div style={{display:"flex",gap:4,overflowX:"auto",padding:"4px 0 2px",scrollbarWidth:"thin"}}>{dayPlans.map(p=>{const c=SUBJECT_COLORS[p.subject]||SUBJECT_COLORS["기타"],active=String(selected?.id)===String(p.id);return <button key={p.id} onClick={()=>choosePlan(p)} aria-pressed={active} title={`${p.subject} · ${p.content}`} style={{flexShrink:0,maxWidth:152,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",border:`1px solid ${active?"#735B47":"transparent"}`,borderRadius:6,background:c.bg,color:c.text,padding:"5px 7px",fontSize:"0.68rem",fontWeight:700,cursor:"pointer"}}>{codeOf(p)} {p.content}</button>;})}</div>}
-          <div style={{fontSize:"0.66rem",color:"#927C65",marginTop:4}}>{mode==="edit"?"기록 블록을 누르면 구간·목표를 수정할 수 있어.":mode==="erase"?"지울 칸을 누르거나 드래그해.":"선택한 목표로 실제 공부한 칸을 누르거나 드래그해. 스크롤은 왼쪽 시각 영역에서."}</div>
+          <div style={{fontSize:"0.66rem",color:"#927C65",marginTop:4}}>{mode==="edit"?"기록 블록을 누르면 구간·목표를 수정할 수 있어.":mode==="erase"?"지울 칸을 누르거나 드래그해.":paintSubject===FILLER_SLOT?"미집계 선택됨 · 회색으로 칠해지며 공부 시간에서 제외돼.":"선택한 목표로 실제 공부한 칸을 누르거나 드래그해. 스크롤은 왼쪽 시각 영역에서."}</div>
         </div>
         <div style={{background:"#FFFCF7",border:"1px solid #E3D6C6",borderRadius:10,overflow:"hidden",userSelect:"none"}}>
           <div style={{display:"grid",gridTemplateColumns:"44px repeat(6,minmax(0,1fr))",borderBottom:"1px solid #E3D6C6",color:"#927C65",fontSize:"0.65rem",textAlign:"center",padding:"5px 0"}}><span/>{Array.from({length:6},(_,i)=><span key={i}>:{String(i*10).padStart(2,"0")}</span>)}</div>
@@ -3143,7 +3145,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
               <div style={{display:"flex",alignItems:"center",justifyContent:"center",color:"#927C65",fontSize:"0.68rem",touchAction:"pan-y"}}>{String(h).padStart(2,"0")}시</div>
               <div style={{position:"relative",display:"grid",gridTemplateColumns:"repeat(6,minmax(0,1fr))",minHeight:38,touchAction:"none"}}>
                 {Array.from({length:6},(_,mi)=>{const si=hi*6+mi,v=displaySlots[si],sub=slotSubject(v,metadata);const c=sub===FILLER_SLOT?FILLER_COLOR:SUBJECT_COLORS[sub];return <button type="button" key={mi} data-study-slot={si} aria-label={`${slotLabel(si)} ${sub||"빈 칸"}`} onKeyDown={e=>{if(e.key!=="Enter"&&e.key!==" ")return;e.preventDefault();if(mode==="edit")openBlock(si);else if(mode==="erase"||selected||paintSubject)applyPatch(date,{[si]:mode==="erase"?emptySlot():selected?slotForPlan(selected):{kind:"subject",subject:paintSubject}});}} style={{background:c?.bg||"#FFFCF7",border:"none",borderLeft:"1px solid #E9DFD2",padding:0,minWidth:0,cursor:mode==="edit"?"pointer":"crosshair",touchAction:"none"}}/>;})}
-                {Array.from({length:6},(_,mi)=>mi).filter(mi=>mi===0||slotKey(displaySlots[hi*6+mi])!==slotKey(displaySlots[hi*6+mi-1])).map(mi=>{const si=hi*6+mi,v=displaySlots[si],sub=slotSubject(v,metadata);if(!sub)return null;let end=mi+1;while(end<6&&slotKey(displaySlots[hi*6+end])===slotKey(v))end++;const span=end-mi,id=slotPlanId(v),p=metadata.get(id),code=id?(codes.get(String(p?resolvePlanRoot(p):v.rootId??id))||goalCode(v.rootId??id)):null,name=p?.content||v?.content||sub,c=sub===FILLER_SLOT?FILLER_COLOR:SUBJECT_COLORS[sub]||SUBJECT_COLORS["기타"],highlight=id&&(id===String(selected?.id)||id===selectedId);
+                {Array.from({length:6},(_,mi)=>mi).filter(mi=>mi===0||slotKey(displaySlots[hi*6+mi])!==slotKey(displaySlots[hi*6+mi-1])).map(mi=>{const si=hi*6+mi,v=displaySlots[si],sub=slotSubject(v,metadata);if(!sub)return null;let end=mi+1;while(end<6&&slotKey(displaySlots[hi*6+end])===slotKey(v))end++;const span=end-mi,id=slotPlanId(v),p=metadata.get(id),code=id?(codes.get(String(p?resolvePlanRoot(p):v.rootId??id))||goalCode(v.rootId??id)):null,name=p?.content||v?.content||sub,c=sub===FILLER_SLOT?FILLER_COLOR:SUBJECT_COLORS[sub]||SUBJECT_COLORS["기타"],highlight=(id&&(id===String(selected?.id)||id===selectedId))||(sub===FILLER_SLOT&&mode==="paint"&&paintSubject===FILLER_SLOT);
                   return <div key={mi} style={{position:"absolute",left:`${mi/6*100}%`,width:`${span/6*100}%`,top:1,bottom:1,pointerEvents:"none",borderRadius:5,border:highlight?"2px solid #735B47":"1px solid #FFFFFF90",background:c.bg,color:c.text,padding:span===1?"1px 0":"2px 4px",overflow:"hidden",display:"flex",flexDirection:"column",justifyContent:"center",alignItems:span===1?"center":"stretch"}}>
                     <span style={{fontSize:span===1?"0.57rem":"0.68rem",fontWeight:800,overflow:"hidden",whiteSpace:"nowrap",textOverflow:"ellipsis",maxWidth:"100%"}}>{code?`${code}${span>1?` ${name}`:""}`:sub}</span>
                     {span>1&&<span style={{fontSize:"0.59rem",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{code?`${sub} · `:""}{span*10}분</span>}
@@ -3153,7 +3155,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
             </div>)}
           </div>
         </div>
-        <div style={{display:"flex",flexWrap:"wrap",gap:5,marginTop:6}}>{Object.entries(subMins).map(([sub,m])=><span key={sub} style={{background:SUBJECT_COLORS[sub]?.light,color:SUBJECT_COLORS[sub]?.text,borderRadius:6,padding:"3px 6px",fontSize:"0.69rem"}}>{sub} {m}분</span>)}</div>
+        <div style={{display:"flex",flexWrap:"wrap",gap:5,marginTop:6}}>{Object.entries(subMins).map(([sub,m])=><span key={sub} style={{background:SUBJECT_COLORS[sub]?.light,color:SUBJECT_COLORS[sub]?.text,borderRadius:6,padding:"3px 6px",fontSize:"0.69rem"}}>{sub} {m}분</span>)}{fillerMins>0&&<span style={{background:FILLER_COLOR.light,color:FILLER_COLOR.text,borderRadius:6,padding:"3px 6px",fontSize:"0.69rem"}}>미집계 {fillerMins}분 · 공부 시간 제외</span>}</div>
       </div>
       <div style={{marginTop:12}}><NightNoteCard date={date} note={(data.nightNotes||{})[date]} onSave={text=>setData(d=>({...d,nightNotes:{...(d.nightNotes||{}),[date]:text}}))} onDelete={()=>setData(d=>{const nn={...(d.nightNotes||{})};delete nn[date];return {...d,nightNotes:nn};})}/></div>
       {detailPlan&&<Modal title={`${codeOf(detailPlan)} · 목표 상세`} onClose={()=>setDetailId(null)}>
