@@ -1007,7 +1007,8 @@ function normalizeGoalClipboard(raw){
   const goals=raw.goals.map(goalTemplate).filter(Boolean);
   return goals.length?{version:1,sourceDate:typeof raw.sourceDate==="string"?raw.sourceDate:"",goals}:null;
 }
-function loadGoalClipboard(){try{return normalizeGoalClipboard(JSON.parse(localStorage.getItem(PLAN_CLIPBOARD_KEY)||"null"));}catch{return null;}}
+let goalClipboardMemory=null;
+function loadGoalClipboard(){try{return normalizeGoalClipboard(JSON.parse(localStorage.getItem(PLAN_CLIPBOARD_KEY)||"null"))||goalClipboardMemory;}catch{return goalClipboardMemory;}}
 function appendGoalTemplates(data,templates,date,ids){
   if(!/^\d{4}-\d{2}-\d{2}$/.test(date))return data;
   const list=data.plans2||[],used=new Set(list.map(p=>String(p.id)));
@@ -2866,22 +2867,41 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
   const [batchReviewOpen,setBatchReviewOpen]=useState(false);
   const [goalClipboard,setGoalClipboard]=useState(loadGoalClipboard);
   const [clipboardNotice,setClipboardNotice]=useState("");
+  const [pastePending,setPastePending]=useState(null);
+  const clipboardRef=useRef(goalClipboard);
+  const pasteLock=useRef(false);
   function copyGoals(plans,sourceDate=date){
     const goals=plans.map(goalTemplate).filter(Boolean);
-    if(!goals.length)return;
+    if(!goals.length){setClipboardNotice("복사할 학습 목표가 없어.");return false;}
     const clip={version:1,sourceDate,goals};
-    setGoalClipboard(clip);
+    clipboardRef.current=clip;goalClipboardMemory=clip;setGoalClipboard(clip);
     try{localStorage.setItem(PLAN_CLIPBOARD_KEY,JSON.stringify(clip));}catch{}
     setClipboardNotice(`${goals.length}개 복사 완료 · 날짜 선택 후 붙여넣기`);
+    return true;
   }
-  function pasteGoals(){
-    if(!goalClipboard?.goals.length)return;
-    const templates=goalClipboard.goals, destination=date;
-    // Generate IDs outside the updater so replay/StrictMode cannot generate a different copy.
+  function pasteGoals(destination=date){
+    if(pasteLock.current)return;
+    const clip=normalizeGoalClipboard(clipboardRef.current)||loadGoalClipboard();
+    if(!clip?.goals.length){setClipboardNotice("먼저 목표를 복사해 줘.");return;}
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(destination)){setClipboardNotice("붙여넣을 날짜를 확인해 줘.");return;}
+    const templates=clip.goals;
     const ids=templates.map(()=>`${Date.now()}-${makeRandomId()}`);
+    pasteLock.current=true;
+    setPastePending({ids,destination});
     setData(d=>appendGoalTemplates(d,templates,destination,ids));
-    setPlanView("day");setClipboardNotice(`${destination}에 ${templates.length}개 목표 추가됨`);
+    setPlanView("day");setClipboardNotice("목표 추가 확인 중…");
   }
+  useEffect(()=>{
+    if(!pastePending)return;
+    const byId=new Map((data.plans2||[]).map(p=>[String(p.id),p]));
+    const count=pastePending.ids.filter(id=>byId.get(id)?.date===pastePending.destination&&byId.get(id)?.status==="todo").length;
+    if(count===pastePending.ids.length){
+      setClipboardNotice(`${pastePending.destination}에 ${count}개 목표 추가 완료`);
+      pasteLock.current=false;setPastePending(null);return;
+    }
+    const t=setTimeout(()=>{pasteLock.current=false;setPastePending(null);setClipboardNotice(`목표 추가 확인 실패 (${count}/${pastePending.ids.length}) · 목록을 확인한 뒤 다시 시도해 줘.`);},3000);
+    return ()=>clearTimeout(t);
+  },[data.plans2,pastePending]);
   const hours=Array.from({length:TOTAL_HOURS},(_,i)=>(START_HOUR+i)%24);
   const daySlots=data.timetable[date]||{};
   const index=planIndex(data),metadata=slotMetadataIndex(data),codes=goalCodes(data);
@@ -3103,8 +3123,9 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
           </div>
           {planView==="day"&&<div style={{display:"flex",alignItems:"center",gap:4,flexWrap:"wrap",marginBottom:5}}>
             <button type="button" style={miniButton} disabled={!dayPlans.length} onClick={()=>copyGoals(dayPlans)}>하루 목표 복사 ({dayPlans.length})</button>
-            <button type="button" style={miniButton} disabled={!goalClipboard?.goals.length} onClick={pasteGoals}>붙여넣기{goalClipboard?.goals.length?` (${goalClipboard.goals.length})`:""}</button>
-            {goalClipboard&&<span style={{fontSize:"0.65rem",color:"#826D58"}}>{goalClipboard.sourceDate} 복사본</span>}
+            <button type="button" style={miniButton} disabled={!goalClipboard?.goals.length||!!pastePending} onClick={()=>pasteGoals()} >붙여넣기{goalClipboard?.goals.length?` (${goalClipboard.goals.length})`:""}</button>
+            {goalClipboard&&<span style={{fontSize:"0.65rem",color:"#826D58"}}>{goalClipboard.sourceDate} 복사본 · {date}에 붙여넣기</span>}
+            <span style={{fontSize:"0.6rem",color:"#927C65",marginLeft:"auto"}}>복사 v2</span>
             {clipboardNotice&&<div role="status" style={{width:"100%",fontSize:"0.67rem",color:"#59734A"}}>{clipboardNotice}</div>}
           </div>}
           {planView==="day"&&<div style={{background:"#FFFCF7",border:"1px solid #E3D6C6",borderRadius:10,padding:3}}>
@@ -3117,6 +3138,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
                   <span style={{flex:1,minWidth:0}}><span style={{display:"block",fontSize:"0.78rem",fontWeight:700,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{p.content}</span><span style={{display:"block",fontSize:"0.64rem",color:"#826D58",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{p.subject}{qty?` · ${qty}`:""}{p.planRating?` · ★${p.planRating}`:""}{p.failReason?` · ${FAIL_REASONS[p.failReason]?.label||p.failReason}`:p.status==="failed"?" · 사유 미분류":""}</span></span>
                   <span style={{fontSize:"0.68rem",fontWeight:700,fontVariantNumeric:"tabular-nums",flexShrink:0}}>{stat.totalMinutes||0}/{p.expectedMinutes??"—"}분</span>
                 </button>
+                <button type="button" aria-label="이 목표 복사" title="이 목표 복사" onClick={()=>copyGoals([p],p.date)} style={{...miniButton,padding:"4px 5px",background:"transparent",border:0,fontSize:"0.67rem",flexShrink:0}}>복사</button>
                 <button aria-label="목표 상세 및 수정" onClick={()=>showDetail(p)} style={{...miniButton,padding:"4px 6px",border:"none",background:"transparent",fontSize:"1rem"}}>···</button>
               </div>;
             })}
