@@ -28,6 +28,10 @@ const DELETE_REASONS = {
   OTHER:        { label:"기타", desc:"위 항목에 해당하지 않음", color:"#806D5C" },
 };
 
+const MEMO_SUBJECT = "기타";
+const STUDY_SUBJECTS = SUBJECTS.filter(s=>s!==MEMO_SUBJECT);
+const isOtherMemo = p=>p?.memoOnly===true;
+const isOtherPlan = p=>p?.subject===MEMO_SUBJECT;
 const FILLER_SLOT = "미집계"; // 불가피한 시간·타이머로 따로 측정하지 않은 시간: 공부량에서 제외
 const FILLER_COLOR = { bg:"#D4D1CC", light:"#D4D1CC65", text:"#514E49" };
 const SUBJECT_COLORS = {
@@ -845,7 +849,7 @@ function slotSubject(v, index){
   if(!v||v.kind==="empty")return null;
   return (index&&index.get(slotPlanId(v))?.subject)||v.subject||null;
 }
-function planIndex(data){return new Map((data.plans2||[]).filter(p=>p.status!=="deletedLog").map(p=>[String(p.id),p]));}
+function planIndex(data){return new Map((data.plans2||[]).filter(p=>p.status!=="deletedLog"&&!isOtherMemo(p)).map(p=>[String(p.id),p]));}
 function slotMetadataIndex(data){const map=planIndex(data);for(const p of data.plans2||[])if(p.status==="deletedLog"&&p.originalPlanId!=null&&!map.has(String(p.originalPlanId)))map.set(String(p.originalPlanId),p.archivedPlan||p);return map;}
 function goalCode(root){
   // Stable across sorting, devices, and carryover. Not a position in today's list.
@@ -855,14 +859,14 @@ function goalCode(root){
 }
 function goalCodes(data){
   const roots=new Set(),numbers=new Map();
-  for(const p of data.plans2||[]){const root=String(resolvePlanRoot(p));roots.add(root);const n=Number(p.goalNumber??p.archivedPlan?.goalNumber);if(Number.isInteger(n)&&n>0)numbers.set(root,n);}
+  for(const p of data.plans2||[]){if(isOtherMemo(p))continue;const root=String(resolvePlanRoot(p));roots.add(root);const n=Number(p.goalNumber??p.archivedPlan?.goalNumber);if(Number.isInteger(n)&&n>0)numbers.set(root,n);}
   for(const day of Object.values(data.timetable||{}))for(const v of Object.values(day||{}))if(slotPlanId(v)){const root=String(v.rootId??v.planId);roots.add(root);if(!numbers.has(root)&&Number.isInteger(v.goalNumber)&&v.goalNumber>0)numbers.set(root,v.goalNumber);}
   const buckets=new Map(),result=new Map();
   for(const root of roots){const code=numbers.has(root)?String(numbers.get(root)).padStart(2,"0"):`L${goalCode(root).slice(-4)}`;if(!buckets.has(code))buckets.set(code,[]);buckets.get(code).push(root);}
   for(const [code,rs] of buckets)rs.sort().forEach((r,i)=>result.set(r,rs.length===1?code:`${code}-${i+1}`));
   return result;
 }
-function nextGoalNumber(data){let max=0;for(const p of data.plans2||[])max=Math.max(max,Number(p.goalNumber??p.archivedPlan?.goalNumber)||0);for(const day of Object.values(data.timetable||{}))for(const v of Object.values(day||{}))if(slotPlanId(v))max=Math.max(max,Number(v.goalNumber)||0);return max+1;}
+function nextGoalNumber(data){let max=0;for(const p of data.plans2||[])if(!isOtherMemo(p))max=Math.max(max,Number(p.goalNumber??p.archivedPlan?.goalNumber)||0);for(const day of Object.values(data.timetable||{}))for(const v of Object.values(day||{}))if(slotPlanId(v))max=Math.max(max,Number(v.goalNumber)||0);return max+1;}
 function slotForPlan(p){return {kind:"goal",planId:String(p.id),rootId:String(resolvePlanRoot(p)),...(p.goalNumber?{goalNumber:p.goalNumber}:{}),subject:p.subject,content:p.content};}
 const emptySlot=()=>({kind:"empty"});
 function calcMinutes(daySlots,data) {
@@ -913,7 +917,7 @@ function recordedPlans(data){
     const total=Math.max(0,legacyTotal-removed)+next.reduce((n,x)=>n+x.minutes,0);
     return {...p,totalMinutes:p.totalMinutes==null&&!old.length&&!next.length?null:total,sessions:[...legacy,...next].sort((a,b)=>a.startedAt-b.startedAt),paintMinutes:next.reduce((n,x)=>n+x.minutes,0)};
   };
-  const rows=(data.plans2||[]).map(p=>p.status==="deletedLog"?p:measure(p)),byId=new Map(rows.filter(p=>p.status!=="deletedLog").map(p=>[String(p.id),p]));
+  const rows=(data.plans2||[]).filter(p=>!isOtherMemo(p)).map(p=>p.status==="deletedLog"?p:measure(p)),byId=new Map(rows.filter(p=>p.status!=="deletedLog").map(p=>[String(p.id),p]));
   for(const p of rows)if(p.status==="deletedLog"&&p.archivedPlan&&!byId.has(String(p.originalPlanId)))byId.set(String(p.originalPlanId),measure(p.archivedPlan));
   return rows.map(p=>p.status==="deletedLog"?p:{...p,carryHistory:(p.carryHistory||[]).map(h=>{const source=byId.get(String(h.sourcePlanId));return source?{...h,minutes:Number(source.totalMinutes)||0,sessions:source.sessions}:h;})});
 }
@@ -990,9 +994,38 @@ function resolvePlanRoot(p){
   return base;
 }
 
-function PlanForm({onSave, onClose, editData, defaultDate}) {
+// App-local clipboard stores only goal definitions, never time slots or study results.
+const PLAN_CLIPBOARD_KEY="studyos_plan_clipboard_v1";
+function copyableGoal(p){return !!p&&p.status!=="deletedLog"&&p.subject!==MEMO_SUBJECT&&!isOtherMemo(p)&&typeof p.subject==="string"&&typeof p.content==="string"&&!!p.content.trim();}
+function goalTemplate(p){
+  if(!copyableGoal(p))return null;
+  const num=v=>v==null||v===""||!Number.isFinite(Number(v))||Number(v)<0?null:Number(v);
+  return {subject:p.subject,content:p.content,activity:typeof p.activity==="string"?p.activity:"",targetQty:num(p.targetQty),expectedMinutes:num(p.expectedMinutes)};
+}
+function normalizeGoalClipboard(raw){
+  if(!raw||raw.version!==1||!Array.isArray(raw.goals))return null;
+  const goals=raw.goals.map(goalTemplate).filter(Boolean);
+  return goals.length?{version:1,sourceDate:typeof raw.sourceDate==="string"?raw.sourceDate:"",goals}:null;
+}
+function loadGoalClipboard(){try{return normalizeGoalClipboard(JSON.parse(localStorage.getItem(PLAN_CLIPBOARD_KEY)||"null"));}catch{return null;}}
+function appendGoalTemplates(data,templates,date,ids){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date))return data;
+  const list=data.plans2||[],used=new Set(list.map(p=>String(p.id)));
+  let number=nextGoalNumber(data);
+  const added=[];
+  templates.forEach((raw,i)=>{
+    const t=goalTemplate(raw),id=ids[i];
+    if(!t||!id||used.has(String(id)))return;
+    used.add(String(id));
+    added.push({...t,id,rootId:id,date,goalNumber:number++,status:"todo",originalTargetQty:t.targetQty,originalExpectedMinutes:t.expectedMinutes,actualQty:null,qualityCorrect:null,qualityTotal:null,totalMinutes:0,sessions:[]});
+  });
+  // Existing plans, timetable (including filler slots), and all other data remain untouched.
+  return added.length?{...data,plans2:[...list,...added]}:data;
+}
+
+function PlanForm({onSave, onClose, editData, defaultDate, defaultSubject}) {
   const [date,setDate]=useState(editData?.date||defaultDate||todayStr());
-  const [subject,setSubject]=useState(editData?.subject||"수학");
+  const [subject,setSubject]=useState(editData?.subject||defaultSubject||"수학");
   const [content,setContent]=useState(editData?.content||"");
   const [activity,setActivity]=useState(editData?.activity||"");
   const [targetQty,setTargetQty]=useState(editData?.targetQty??"");
@@ -1001,36 +1034,43 @@ function PlanForm({onSave, onClose, editData, defaultDate}) {
   const [qualityCorrect,setQualityCorrect]=useState(editData?.qualityCorrect??"");
   const [qualityTotal,setQualityTotal]=useState(editData?.qualityTotal??"");
 
+  const memoMode=subject===MEMO_SUBJECT;
+  const legacyOther=!!editData&&isOtherPlan(editData)&&!isOtherMemo(editData);
   return (
-    <Modal title={editData?"계획 수정":"계획 추가"} onClose={onClose}>
+    <Modal title={memoMode?(editData?"기타 메모 수정":"기타 메모 추가"):(editData?"계획 수정":"계획 추가")} onClose={onClose}>
       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:"0.9rem"}}>
         <div>
           <Lbl>날짜</Lbl>
-          <input type="date" value={date} onChange={e=>setDate(e.target.value)} style={inp}/>
+          <input type="date" value={date} disabled={legacyOther} onChange={e=>setDate(e.target.value)} style={inp}/>
         </div>
         <div>
           <Lbl>과목</Lbl>
-          <select value={subject} onChange={e=>setSubject(e.target.value)} style={inp}>
-            {SUBJECTS.map(s=><option key={s}>{s}</option>)}
+          <select value={subject} disabled={!!editData&&isOtherPlan(editData)} onChange={e=>setSubject(e.target.value)} style={inp}>
+            {(editData&&!isOtherPlan(editData)?STUDY_SUBJECTS:SUBJECTS).map(s=><option key={s} value={s}>{s}{s===MEMO_SUBJECT?" (메모)":""}</option>)}
             </select>
         </div>
       </div>
       <div style={{marginBottom:"1.2rem"}}>
-        <Lbl>할 내용</Lbl>
+        <Lbl>{memoMode?"메모":"할 내용"}</Lbl>
         <textarea value={content} onChange={e=>setContent(e.target.value)} rows={3}
-          style={{...inp,resize:"vertical"}} placeholder="예: 수학의 정석 미적분 p.120~150 풀기"/>
+          style={{...inp,resize:"vertical"}} placeholder={memoMode?"오늘 해야 할 일":"예: 수학의 정석 미적분 p.120~150 풀기"}/>
       </div>
-      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9,marginBottom:12}}>
+      {!memoMode&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9,marginBottom:12}}>
         <div><Lbl>학습 활동 (선택)</Lbl><select style={inp} value={activity} onChange={e=>setActivity(e.target.value)}><option value="">일반 계획</option>{ACTIVITIES.map(a=><option key={a}>{a}</option>)}</select></div>
         <div><Lbl>목표량 {activity==="문제 풀이"?"(문제)":"(쪽)"}</Lbl><input style={inp} type="number" min="0" value={targetQty} onChange={e=>setTargetQty(e.target.value)} placeholder="예: 20"/></div>
         <div><Lbl>전체 예상 시간 (분)</Lbl><input style={inp} type="number" min="0" value={expectedMinutes} onChange={e=>setExpectedMinutes(e.target.value)} placeholder="예: 90"/></div>
         <div><Lbl>실제 완료량 (수정 가능)</Lbl><input style={inp} type="number" min="0" value={actualQty} onChange={e=>setActualQty(e.target.value)} placeholder="완료 후 입력"/></div>
         <div><Lbl>맞힌 수 / 인출 성공 수 (선택)</Lbl><input style={inp} type="number" min="0" value={qualityCorrect} onChange={e=>setQualityCorrect(e.target.value)}/></div>
         <div><Lbl>확인한 총수 (선택)</Lbl><input style={inp} type="number" min="0" value={qualityTotal} onChange={e=>setQualityTotal(e.target.value)}/></div>
-      </div>
+      </div>}
       <Btn full onClick={()=>{
         if(!content.trim())return;
         const id=editData?.id||`${Date.now()}-${makeRandomId()}`;
+        if(memoMode){
+          // Old other-subject plans retain all historical fields; only their text can be edited.
+          onSave(legacyOther?{...editData,content:content.trim()}:{id,date,subject:MEMO_SUBJECT,content:content.trim(),memoOnly:true,status:"memo"});
+          onClose();return;
+        }
         // 수정 시 기존 필드(진행상태, 누적시간, 세션기록, 실패사유 등)를 그대로 유지하고
         // 날짜/과목/내용만 덮어씀 — 수정할 때마다 시간이 초기화되던 버그 수정
         onSave({...(editData||{}), id,date,subject,content,activity,
@@ -1299,7 +1339,7 @@ function GoalForm({onSave, onClose, editData, scope, scopeKey}) {
       <div style={{marginBottom:"0.9rem"}}>
         <Lbl>과목</Lbl>
         <select value={subject} onChange={e=>setSubject(e.target.value)} style={inp}>
-          {SUBJECTS.map(s=><option key={s}>{s}</option>)}
+          {(editData?.subject===MEMO_SUBJECT?SUBJECTS:STUDY_SUBJECTS).map(s=><option key={s}>{s}</option>)}
           <option value="전체">전체 (과목 무관)</option>
         </select>
       </div>
@@ -2281,6 +2321,9 @@ function buildReportText(data, period) {
     if(memo && memo.trim()) lines.push(`- [${d}] ${memo}`);
   });
 
+  const otherMemos=(data.plans2||[]).filter(p=>isOtherMemo(p)&&p.status!=="deletedLog"&&new Date(p.date)>=cutoff&&new Date(p.date)<=now);
+  if(otherMemos.length){lines.push("", "[기타 메모]");otherMemos.forEach(p=>lines.push(`- [${p.date}] ${p.content}`));}
+
   // 밤 마무리 한줄
   const nightNotes = Object.entries(data.nightNotes||{}).filter(([d])=>new Date(d)>=cutoff && new Date(d)<=now);
   lines.push("");
@@ -2821,6 +2864,24 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
   const [blockEdit,setBlockEdit]=useState(null);
   const [planView,setPlanView]=useState("day");
   const [batchReviewOpen,setBatchReviewOpen]=useState(false);
+  const [goalClipboard,setGoalClipboard]=useState(loadGoalClipboard);
+  const [clipboardNotice,setClipboardNotice]=useState("");
+  function copyGoals(plans,sourceDate=date){
+    const goals=plans.map(goalTemplate).filter(Boolean);
+    if(!goals.length)return;
+    const clip={version:1,sourceDate,goals};
+    setGoalClipboard(clip);
+    try{localStorage.setItem(PLAN_CLIPBOARD_KEY,JSON.stringify(clip));}catch{}
+    setClipboardNotice(`${goals.length}개 복사 완료 · 날짜 선택 후 붙여넣기`);
+  }
+  function pasteGoals(){
+    if(!goalClipboard?.goals.length)return;
+    const templates=goalClipboard.goals, destination=date;
+    // Generate IDs outside the updater so replay/StrictMode cannot generate a different copy.
+    const ids=templates.map(()=>`${Date.now()}-${makeRandomId()}`);
+    setData(d=>appendGoalTemplates(d,templates,destination,ids));
+    setPlanView("day");setClipboardNotice(`${destination}에 ${templates.length}개 목표 추가됨`);
+  }
   const hours=Array.from({length:TOTAL_HOURS},(_,i)=>(START_HOUR+i)%24);
   const daySlots=data.timetable[date]||{};
   const index=planIndex(data),metadata=slotMetadataIndex(data),codes=goalCodes(data);
@@ -2829,12 +2890,13 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
   const totalMins=calcMinutes(displaySlots,data);
   const subMins=calcSubjectMinutes(displaySlots,data);
   const fillerMins=Object.values(displaySlots).filter(v=>slotSubject(v,metadata)===FILLER_SLOT).length*10;
-  const dayPlans=(data.plans2||[]).filter(p=>p.date===date&&p.status!=="deletedLog").sort((a,b)=>a.subject.localeCompare(b.subject));
+  const dayPlans=(data.plans2||[]).filter(p=>p.date===date&&p.status!=="deletedLog"&&!isOtherPlan(p)&&!isOtherMemo(p)).sort((a,b)=>a.subject.localeCompare(b.subject));
+  const dayMemos=(data.plans2||[]).filter(p=>p.date===date&&p.status!=="deletedLog"&&isOtherPlan(p));
   const batchEligiblePlans=dayPlans.filter(p=>p.status!=="done");
   const selected=dayPlans.find(p=>String(p.id)===selectedId)||(!paintSubject?dayPlans[0]||null:null);
   const detailPlan=index.get(detailId),ratePlan=index.get(rateId);
   const codeOf=p=>codes.get(String(resolvePlanRoot(p)))||goalCode(resolvePlanRoot(p));
-  const choosePlan=p=>{setSelectedId(String(p.id));setPaintSubject("");setMode("paint");};
+  const choosePlan=p=>{if(isOtherPlan(p)||isOtherMemo(p))return;setSelectedId(String(p.id));setPaintSubject("");setMode("paint");};
   function changeDate(v){if(!v)return;stroke.current=null;setPreview(null);setDate(v);setSelectedId(null);setPaintSubject("");setBlockEdit(null);}
   function applyPatch(dayDate,patch,expected){
     const before={},after={};
@@ -2857,7 +2919,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
   function cellAt(e){const hit=document.elementFromPoint(e.clientX,e.clientY)?.closest("[data-study-slot]");return hit?Number(hit.dataset.studySlot):null;}
   function pointerDown(e){if(e.button!==0&&e.pointerType==="mouse")return;const si=cellAt(e);if(si==null)return;
     if(mode==="edit"){openBlock(si);return;}
-    if(mode==="paint"&&!selected&&!paintSubject)return;
+    if(mode==="paint"&&((!selected&&!paintSubject)||paintSubject===MEMO_SUBJECT))return;
     e.preventDefault();e.currentTarget.setPointerCapture?.(e.pointerId);
     const value=mode==="erase"?emptySlot():selected?slotForPlan(selected):{kind:"subject",subject:paintSubject};
     stroke.current={id:e.pointerId,date,last:si,patch:{[si]:value},value,base:{...daySlots}};setPreview({...stroke.current.patch});
@@ -2873,8 +2935,8 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
     if(!Array.from({length:b.end-b.start},(_,i)=>b.start+i).every(i=>slotKey(day[i])===slotKey(b.value))){alert("다른 기기에서 기록이 바뀌었어. 다시 열어줘.");setBlockEdit(null);return;}
     if(!remove&&(b.newStart>=b.newEnd||b.newStart<0||b.newEnd>TOTAL_SLOTS)){alert("시작·종료 시간을 확인해줘.");return;}
     let value=b.value;
-    if(b.choice.startsWith("p:")){const p=index.get(b.choice.slice(2));if(p)value=slotForPlan(p);else if(slotPlanId(value)!==b.choice.slice(2)){alert("목표가 삭제되었어.");return;}}
-    else value={kind:"subject",subject:b.choice.slice(2)};
+    if(b.choice.startsWith("p:")){const p=index.get(b.choice.slice(2));if(p&&(!isOtherPlan(p)||slotPlanId(value)===String(p.id)))value=slotForPlan(p);else if(slotPlanId(value)!==b.choice.slice(2)){alert("목표가 삭제되었어.");return;}}
+    else {const sub=b.choice.slice(2);if(!remove&&sub===MEMO_SUBJECT&&slotSubject(b.value)!==MEMO_SUBJECT)return;value={kind:"subject",subject:sub};}
     if(!remove&&Array.from({length:b.newEnd-b.newStart},(_,i)=>b.newStart+i).some(i=>(i<b.start||i>=b.end)&&slotSubject(day[i])&&slotKey(day[i])!==slotKey(value))&&!confirm("겹치는 다른 공부 기록을 새 구간으로 바꿀까?"))return;
     const patch={};for(let i=b.start;i<b.end;i++)patch[i]=emptySlot();if(!remove)for(let i=b.newStart;i<b.newEnd;i++)patch[i]=value;
     applyPatch(b.date,patch);setBlockEdit(null);
@@ -2882,9 +2944,9 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
 
   function savePlan(p){
     setData(d=>{const list=[...(d.plans2||[])];const idx=list.findIndex(x=>String(x.id)===String(p.id));
-      if(idx>=0){const fields=["date","subject","content","activity","targetQty","expectedMinutes","actualQty","qualityCorrect","qualityTotal","originalTargetQty","originalExpectedMinutes","rootId"];
+      if(idx>=0){const fields=isOtherPlan(list[idx])?(isOtherMemo(list[idx])?["date","content"]:["content"]):["date","subject","content","activity","targetQty","expectedMinutes","actualQty","qualityCorrect","qualityTotal","originalTargetQty","originalExpectedMinutes","rootId"];
         const original=list[idx];const patch={};for(const k of fields)if(!editPlan||!sameValue(p[k],editPlan[k]))patch[k]=p[k];list[idx]={...original,...patch};
-      }else if(!editPlan)list.push({...p,goalNumber:nextGoalNumber(d)});else return d;
+      }else if(!editPlan)list.push(isOtherMemo(p)?p:{...p,goalNumber:nextGoalNumber(d)});else return d;
       // A name/subject edit only updates the plan entity; it never re-stamps timeline slots.
       return {...d,plans2:list};});
   }
@@ -2895,6 +2957,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
       const idx=list.findIndex(p=>p.id===id);
       if(idx<0)return d;
       const plan=list[idx];
+      if(isOtherMemo(plan)){list.splice(idx,1);return {...d,plans2:list};}
       const deletedAt=Date.now();
       const log={
         id:`__deleted__${String(plan.id)}__${deletedAt}__${makeRandomId()}`,
@@ -2943,7 +3006,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
     if(activeTimer&&String(activeTimer.planId)===String(id)&&status!=="todo"){alert("기존 실행 중인 타이머를 먼저 종료·보존해줘.");return;}
     setData(d=>{
       const list=[...(d.plans2||[])];
-      const idx=list.findIndex(x=>x.id===id);if(idx<0)return d;
+      const idx=list.findIndex(x=>x.id===id);if(idx<0||isOtherPlan(list[idx])||isOtherMemo(list[idx]))return d;
       const plan={...list[idx],...extraPatch,status};
       if(status==="failed"&&failReason) plan.failReason=failReason;
       list[idx]=plan;
@@ -2965,7 +3028,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
         const idx=list.findIndex(p=>String(p.id)===idStr);
         if(idx<0)continue;
         const original=list[idx];
-        if(original.status==="done"||original.status==="deletedLog")continue;
+        if(original.status==="done"||original.status==="deletedLog"||isOtherPlan(original)||isOtherMemo(original))continue;
         if(mode==="deleted"){
           const deletedAt=Date.now();
           const log={
@@ -3002,6 +3065,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
   function editSessions(planId,newSessions,baseline){
     setData(d=>{const plans=[...(d.plans2||[])],idx=plans.findIndex(p=>String(p.id)===String(planId));if(idx<0)return d;
       const p=plans[idx],tt={...d.timetable};
+      if(isOtherPlan(p)||isOtherMemo(p))return d;
       if(baseline&&!sameValue(p.sessions||[],baseline))return d;
       function slotsOf(session){const result=[];const t=Number(session.startedAt),m=Number(session.minutes);if(!Number.isFinite(t)||!Number.isFinite(m)||m<=0)return result;
         const start=new Date(t);start.setSeconds(0,0);start.setMinutes(Math.floor(start.getMinutes()/10)*10);
@@ -3015,7 +3079,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
       plans[idx]={...p,sessions:newSessions,totalMinutes:newSessions.reduce((n,x)=>n+(Number(x.minutes)||0),0)};return {...d,plans2:plans,timetable:tt};
     });
   }
-  const showDetail=p=>setDetailId(String(p.id));
+  const showDetail=p=>{if(isOtherPlan(p))editGoal(p);else setDetailId(String(p.id));};
   const editGoal=p=>{setDetailId(null);setBlockEdit(null);setEditPlan(p);setPlanModal("edit");};
   function chooseRecordedBlock(session){setDetailId(null);changeDate(session.date);setMode("edit");const si=Math.round((session.startedAt-slotTime(session.date,0))/600000);openBlock(si,session.date);}
   const miniButton={border:"1px solid #D8C8B6",background:"#FFFCF7",color:"#735B47",borderRadius:7,padding:"5px 9px",fontSize:"0.75rem",cursor:"pointer",fontWeight:700};
@@ -3037,6 +3101,12 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
             <div style={{display:"flex",gap:3}}>{[["day","일간"],["week","주간"],["month","월간"]].map(([v,l])=><button key={v} style={{...miniButton,background:planView===v?"#EBDCC8":"#FFFCF7"}} onClick={()=>setPlanView(v)}>{l}</button>)}</div>
             {planView==="day"&&<div style={{display:"flex",gap:4}}><button style={miniButton} disabled={!batchEligiblePlans.length} onClick={()=>setBatchReviewOpen(true)}>일괄 정리 ({batchEligiblePlans.length})</button><button style={{...miniButton,background:"#A17C59",color:"white"}} onClick={()=>{setEditPlan(null);setPlanModal("add");}}>+ 목표</button></div>}
           </div>
+          {planView==="day"&&<div style={{display:"flex",alignItems:"center",gap:4,flexWrap:"wrap",marginBottom:5}}>
+            <button type="button" style={miniButton} disabled={!dayPlans.length} onClick={()=>copyGoals(dayPlans)}>하루 목표 복사 ({dayPlans.length})</button>
+            <button type="button" style={miniButton} disabled={!goalClipboard?.goals.length} onClick={pasteGoals}>붙여넣기{goalClipboard?.goals.length?` (${goalClipboard.goals.length})`:""}</button>
+            {goalClipboard&&<span style={{fontSize:"0.65rem",color:"#826D58"}}>{goalClipboard.sourceDate} 복사본</span>}
+            {clipboardNotice&&<div role="status" style={{width:"100%",fontSize:"0.67rem",color:"#59734A"}}>{clipboardNotice}</div>}
+          </div>}
           {planView==="day"&&<div style={{background:"#FFFCF7",border:"1px solid #E3D6C6",borderRadius:10,padding:3}}>
             {!dayPlans.length&&<div style={{padding:12,fontSize:"0.8rem",color:"#927C65"}}>목표를 추가하고 바로 색칠할 수 있어.</div>}
             {dayPlans.map(p=>{const id=String(p.id),c=SUBJECT_COLORS[p.subject]||SUBJECT_COLORS["기타"],active=String(selected?.id)===id,stat=measuredMap.get(id)||p,qty=p.targetQty!=null?`${p.actualQty??0}/${p.targetQty}${p.activity==="문제 풀이"?"문제":"쪽"}`:p.actualQty!=null?`${p.actualQty}${p.activity==="문제 풀이"?"문제":"쪽"}`:"";
@@ -3051,13 +3121,20 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
               </div>;
             })}
           </div>}
+          {planView==="day"&&<div style={{marginTop:8,background:"#FFFCF7",border:"1px solid #E3D6C6",borderRadius:10,padding:6}}>
+            <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:5,marginBottom:dayMemos.length?3:0}}><strong style={{color:"#735B47",fontSize:"0.76rem"}}>기타 · 오늘 할 일 메모</strong><button style={miniButton} onClick={()=>{setEditPlan(null);setPlanModal("memo");}}>+ 메모</button></div>
+            {dayMemos.map(p=><div key={p.id} style={{display:"flex",alignItems:"center",gap:5,minHeight:34,borderTop:"1px solid #F0E7DA",padding:"3px 1px"}}>
+              <button title="메모 수정" onClick={()=>editGoal(p)} style={{flex:1,minWidth:0,textAlign:"left",background:"none",border:0,color:"#604B39",fontSize:"0.78rem",whiteSpace:"pre-wrap",overflowWrap:"anywhere",cursor:"pointer",padding:"3px 2px"}}>{p.content}</button>
+              <button aria-label="메모 삭제" style={{...miniButton,border:0,background:"transparent",padding:"4px 7px"}} onClick={()=>{if(confirm("이 메모를 삭제할까?"))deletePlan(p.id,"OTHER");}}>×</button>
+            </div>)}
+          </div>}
           {planView==="week"&&(()=>{
             const dt=new Date(date);
             const day=dt.getDay();
             const mon=new Date(dt); mon.setDate(dt.getDate()-(day===0?6:day-1));
             const weekDates=Array.from({length:7},(_,i)=>{const x=new Date(mon);x.setDate(mon.getDate()+i);return x.toISOString().slice(0,10);});
             const DAY_KO=["월","화","수","목","금","토","일"];
-            const weekPlans=(data.plans2||[]).filter(p=>weekDates.includes(p.date)&&p.status!=="deletedLog");
+            const weekPlans=(data.plans2||[]).filter(p=>weekDates.includes(p.date)&&p.status!=="deletedLog"&&!isOtherMemo(p));
             return (
               <div>
                 <div style={{color:"#826D58",fontSize:"0.72rem",marginBottom:8}}>
@@ -3073,7 +3150,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
                       <div onClick={()=>{changeDate(wd);setPlanView("day");}} style={{cursor:"pointer",color:wd===todayStr()?"#A17C59":"#806D5C",fontSize:"0.72rem",fontFamily:"'JetBrains Mono',monospace",marginBottom:5}}>
                         {DAY_KO[i]} · {wd.slice(5)}
                       </div>
-                      {wp.map(p=><PlanCard key={p.id} plan={p} onStatus={setStatus} onEdit={p=>{setEditPlan(p);setPlanModal("edit");}} onDelete={deletePlan}
+                      {wp.map(p=>isOtherPlan(p)?<div key={p.id} style={{fontSize:"0.78rem",color:"#604B39",padding:"5px 0"}}>기타 메모 · {p.content}</div>:<PlanCard key={p.id} plan={p} onStatus={setStatus} onEdit={p=>{setEditPlan(p);setPlanModal("edit");}} onDelete={deletePlan}
                         activeTimer={activeTimer} onStopTimer={onStopTimer} measured={measuredMap.get(String(p.id))} onChooseBlock={chooseRecordedBlock}
                         onEditSessions={editSessions}/>)}
                     </div>
@@ -3086,7 +3163,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
 
           {planView==="month"&&(()=>{
             const ym=date.slice(0,7);
-            const monthPlans=(data.plans2||[]).filter(p=>p.date.startsWith(ym)&&p.status!=="deletedLog");
+            const monthPlans=(data.plans2||[]).filter(p=>p.date.startsWith(ym)&&p.status!=="deletedLog"&&!isOtherMemo(p));
             const bySubj={};
             for(const p of monthPlans){bySubj[p.subject]=(bySubj[p.subject]||0)+1;}
             const done=monthPlans.filter(p=>p.status==="done").length;
@@ -3130,7 +3207,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
           <div style={{display:"flex",gap:5,alignItems:"center",minWidth:0}}>
             <select aria-label="색칠할 목표 선택" value={selected?`p:${selected.id}`:paintSubject?`s:${paintSubject}`:""} onChange={e=>{const v=e.target.value;if(v.startsWith("p:")){setSelectedId(v.slice(2));setPaintSubject("");}else{setSelectedId(null);setPaintSubject(v.slice(2));}setMode("paint");}} style={{...inp,flex:1,minWidth:0,padding:"6px 8px",fontSize:"0.77rem"}}>
               <option value="" disabled>목표 또는 과목 선택</option><optgroup label="오늘의 목표">{dayPlans.map(p=><option key={p.id} value={`p:${p.id}`}>{codeOf(p)} · {p.subject} · {p.content}</option>)}</optgroup>
-              <optgroup label="계획 외 공부 / 미집계">{[...SUBJECTS,FILLER_SLOT].map(sub=><option key={sub} value={`s:${sub}`}>{sub}{sub===FILLER_SLOT?" (공부시간 제외)":" · 계획 외"}</option>)}</optgroup>
+              <optgroup label="계획 외 공부 / 미집계">{[...STUDY_SUBJECTS,FILLER_SLOT].map(sub=><option key={sub} value={`s:${sub}`}>{sub}{sub===FILLER_SLOT?" (공부시간 제외)":" · 계획 외"}</option>)}</optgroup>
             </select>
             <button type="button" aria-pressed={mode==="paint"&&paintSubject===FILLER_SLOT} title="공부 시간에 포함하지 않는 회색 기록" onClick={()=>{setSelectedId(null);setPaintSubject(FILLER_SLOT);setMode("paint");}} style={{...miniButton,flexShrink:0,background:mode==="paint"&&paintSubject===FILLER_SLOT?FILLER_COLOR.bg:"#FFFCF7",color:FILLER_COLOR.text,border:mode==="paint"&&paintSubject===FILLER_SLOT?"1px solid #514E49":"1px solid #D8C8B6"}}>미집계</button>
             {selected&&<button style={miniButton} onClick={()=>showDetail(selected)}>목표 상세</button>}
@@ -3144,7 +3221,7 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
             {hours.map((h,hi)=><div key={hi} style={{display:"grid",gridTemplateColumns:"44px minmax(0,1fr)",borderBottom:"1px solid #E9DFD2"}}>
               <div style={{display:"flex",alignItems:"center",justifyContent:"center",color:"#927C65",fontSize:"0.68rem",touchAction:"pan-y"}}>{String(h).padStart(2,"0")}시</div>
               <div style={{position:"relative",display:"grid",gridTemplateColumns:"repeat(6,minmax(0,1fr))",minHeight:38,touchAction:"none"}}>
-                {Array.from({length:6},(_,mi)=>{const si=hi*6+mi,v=displaySlots[si],sub=slotSubject(v,metadata);const c=sub===FILLER_SLOT?FILLER_COLOR:SUBJECT_COLORS[sub];return <button type="button" key={mi} data-study-slot={si} aria-label={`${slotLabel(si)} ${sub||"빈 칸"}`} onKeyDown={e=>{if(e.key!=="Enter"&&e.key!==" ")return;e.preventDefault();if(mode==="edit")openBlock(si);else if(mode==="erase"||selected||paintSubject)applyPatch(date,{[si]:mode==="erase"?emptySlot():selected?slotForPlan(selected):{kind:"subject",subject:paintSubject}});}} style={{background:c?.bg||"#FFFCF7",border:"none",borderLeft:"1px solid #E9DFD2",padding:0,minWidth:0,cursor:mode==="edit"?"pointer":"crosshair",touchAction:"none"}}/>;})}
+                {Array.from({length:6},(_,mi)=>{const si=hi*6+mi,v=displaySlots[si],sub=slotSubject(v,metadata);const c=sub===FILLER_SLOT?FILLER_COLOR:SUBJECT_COLORS[sub];return <button type="button" key={mi} data-study-slot={si} aria-label={`${slotLabel(si)} ${sub||"빈 칸"}`} onKeyDown={e=>{if(e.key!=="Enter"&&e.key!==" ")return;e.preventDefault();if(mode==="edit")openBlock(si);else if(mode==="erase"||selected||(paintSubject&&paintSubject!==MEMO_SUBJECT))applyPatch(date,{[si]:mode==="erase"?emptySlot():selected?slotForPlan(selected):{kind:"subject",subject:paintSubject}});}} style={{background:c?.bg||"#FFFCF7",border:"none",borderLeft:"1px solid #E9DFD2",padding:0,minWidth:0,cursor:mode==="edit"?"pointer":"crosshair",touchAction:"none"}}/>;})}
                 {Array.from({length:6},(_,mi)=>mi).filter(mi=>mi===0||slotKey(displaySlots[hi*6+mi])!==slotKey(displaySlots[hi*6+mi-1])).map(mi=>{const si=hi*6+mi,v=displaySlots[si],sub=slotSubject(v,metadata);if(!sub)return null;let end=mi+1;while(end<6&&slotKey(displaySlots[hi*6+end])===slotKey(v))end++;const span=end-mi,id=slotPlanId(v),p=metadata.get(id),code=id?(codes.get(String(p?resolvePlanRoot(p):v.rootId??id))||goalCode(v.rootId??id)):null,name=p?.content||v?.content||sub,c=sub===FILLER_SLOT?FILLER_COLOR:SUBJECT_COLORS[sub]||SUBJECT_COLORS["기타"],highlight=(id&&(id===String(selected?.id)||id===selectedId))||(sub===FILLER_SLOT&&mode==="paint"&&paintSubject===FILLER_SLOT);
                   return <div key={mi} style={{position:"absolute",left:`${mi/6*100}%`,width:`${span/6*100}%`,top:1,bottom:1,pointerEvents:"none",borderRadius:5,border:highlight?"2px solid #735B47":"1px solid #FFFFFF90",background:c.bg,color:c.text,padding:span===1?"1px 0":"2px 4px",overflow:"hidden",display:"flex",flexDirection:"column",justifyContent:"center",alignItems:span===1?"center":"stretch"}}>
                     <span style={{fontSize:span===1?"0.57rem":"0.68rem",fontWeight:800,overflow:"hidden",whiteSpace:"nowrap",textOverflow:"ellipsis",maxWidth:"100%"}}>{code?`${code}${span>1?` ${name}`:""}`:sub}</span>
@@ -3160,25 +3237,29 @@ function ScheduleView({data,setData,initDate,activeTimer,onStopTimer}) {
       <div style={{marginTop:12}}><NightNoteCard date={date} note={(data.nightNotes||{})[date]} onSave={text=>setData(d=>({...d,nightNotes:{...(d.nightNotes||{}),[date]:text}}))} onDelete={()=>setData(d=>{const nn={...(d.nightNotes||{})};delete nn[date];return {...d,nightNotes:nn};})}/></div>
       {detailPlan&&<Modal title={`${codeOf(detailPlan)} · 목표 상세`} onClose={()=>setDetailId(null)}>
         <PlanCard key={detailPlan.id} plan={detailPlan} measured={measuredMap.get(String(detailPlan.id))} onChooseBlock={chooseRecordedBlock} onStatus={setStatus} onEdit={editGoal} onDelete={(id,reason)=>{deletePlan(id,reason);setDetailId(null);}} activeTimer={activeTimer} onStopTimer={onStopTimer} onEditSessions={editSessions}/>
-        <Btn full onClick={()=>{if(detailPlan.date!==date)changeDate(detailPlan.date);choosePlan(detailPlan);setDetailId(null);}}>이 목표 색칠하기</Btn>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:5}}>
+          <Btn full outline onClick={()=>{copyGoals([detailPlan],detailPlan.date);setDetailId(null);setPlanView("day");}}>이 목표 복사</Btn>
+          <Btn full onClick={()=>{if(detailPlan.date!==date)changeDate(detailPlan.date);choosePlan(detailPlan);setDetailId(null);}}>이 목표 색칠하기</Btn>
+        </div>
       </Modal>}
       {ratePlan&&<PlanRatingModal plan={ratePlan} onConfirm={(score,qty)=>{setStatus(ratePlan.id,"done",null,{planRating:score,actualQty:qty});setRateId(null);}} onClose={()=>setRateId(null)}/>}
       {blockEdit&&<Modal title="공부 블록 수정" onClose={()=>setBlockEdit(null)}>
         <div style={{color:"#735B47",fontSize:"0.85rem",marginBottom:10}}>{blockEdit.date} · {slotLabel(blockEdit.start)} ~ {slotLabel(blockEdit.end)} · {(blockEdit.end-blockEdit.start)*10}분<br/>{metadata.get(slotPlanId(blockEdit.value))?.content||blockEdit.value?.content||slotSubject(blockEdit.value)}</div>
         <Lbl>연결 목표 / 과목</Lbl><select style={inp} value={blockEdit.choice} onChange={e=>setBlockEdit(b=>({...b,choice:e.target.value}))}>
+          {blockEdit.choice===`s:${MEMO_SUBJECT}`&&<option value={blockEdit.choice}>기타 (기존 기록)</option>}
           {blockEdit.choice.startsWith("p:")&&!dayPlans.some(p=>`p:${p.id}`===blockEdit.choice)&&<option value={blockEdit.choice}>{metadata.get(blockEdit.choice.slice(2))?.content||blockEdit.value?.content||"보존된 목표"}</option>}
-          <optgroup label="오늘의 목표">{dayPlans.map(p=><option key={p.id} value={`p:${p.id}`}>{codeOf(p)} · {p.subject} · {p.content}</option>)}</optgroup><optgroup label="계획 외 / 미집계">{[...SUBJECTS,FILLER_SLOT].map(sub=><option key={sub} value={`s:${sub}`}>{sub}</option>)}</optgroup>
+          <optgroup label="오늘의 목표">{dayPlans.map(p=><option key={p.id} value={`p:${p.id}`}>{codeOf(p)} · {p.subject} · {p.content}</option>)}</optgroup><optgroup label="계획 외 / 미집계">{[...STUDY_SUBJECTS,FILLER_SLOT].map(sub=><option key={sub} value={`s:${sub}`}>{sub}</option>)}</optgroup>
         </select>
         <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,margin:"10px 0"}}>{[["newStart","시작"],["newEnd","종료"]].map(([key,label])=><div key={key}><Lbl>{label}</Lbl><select style={inp} value={blockEdit[key]} onChange={e=>setBlockEdit(b=>({...b,[key]:Number(e.target.value)}))}>{Array.from({length:TOTAL_SLOTS+1},(_,i)=>i).filter(i=>key==="newStart"?i<TOTAL_SLOTS:i>0).map(i=><option key={i} value={i}>{slotLabel(i)}</option>)}</select></div>)}</div>
-        <div style={{display:"flex",gap:5,flexWrap:"wrap"}}><Btn onClick={()=>saveBlock()}>구간 저장</Btn><Btn outline color="#A64444" onClick={()=>{if(confirm("이 구간을 지울까?"))saveBlock(true);}}>구간 삭제</Btn>{index.get(slotPlanId(blockEdit.value))&&<Btn outline onClick={()=>editGoal(index.get(slotPlanId(blockEdit.value)))}>목표 내용 수정</Btn>}</div>
+        <div style={{display:"flex",gap:5,flexWrap:"wrap"}}><Btn onClick={()=>saveBlock()}>구간 저장</Btn><Btn outline color="#A64444" onClick={()=>{if(confirm("이 구간을 지울까?"))saveBlock(true);}}>구간 삭제</Btn>{index.get(slotPlanId(blockEdit.value))&&!isOtherPlan(index.get(slotPlanId(blockEdit.value)))&&<Btn outline onClick={()=>editGoal(index.get(slotPlanId(blockEdit.value)))}>목표 내용 수정</Btn>}</div>
       </Modal>}
 
       {batchReviewOpen&&(
         <BatchPlanReviewModal date={date} plans={dayPlans} onApply={applyBatchPlanAction} onClose={()=>setBatchReviewOpen(false)}/>
       )}
 
-      {(planModal==="add"||planModal==="edit")&&(
-        <PlanForm editData={planModal==="edit"?editPlan:null} defaultDate={date}
+      {(planModal==="add"||planModal==="edit"||planModal==="memo")&&(
+        <PlanForm editData={planModal==="edit"?editPlan:null} defaultDate={date} defaultSubject={planModal==="memo"?MEMO_SUBJECT:undefined}
           onSave={p=>{savePlan(p);setPlanModal(null);setEditPlan(null);}}
           onClose={()=>{setPlanModal(null);setEditPlan(null);}}/>
       )}
@@ -3271,7 +3352,7 @@ function CalendarView({data,setData,onSelectDate}) {
           const mins=calcMinutes(slots,data);
           const subMins=calcSubjectMinutes(slots,data);
           const topSub=Object.entries(subMins).sort((a,b)=>b[1]-a[1])[0]?.[0];
-          const plans=(data.plans2||[]).filter(p=>p.date===dateStr&&p.status!=="deletedLog");
+          const plans=(data.plans2||[]).filter(p=>p.date===dateStr&&p.status!=="deletedLog"&&!isOtherMemo(p));
           const done=plans.filter(p=>p.status==="done").length;
           const failed=plans.filter(p=>p.status==="failed").length;
           const isToday=dateStr===today;
@@ -3318,7 +3399,7 @@ function CalendarView({data,setData,onSelectDate}) {
             : selDayPlans.map(p=>{
                 const c=SUBJECT_COLORS[p.subject];
                 const statusColor = p.status==="done"?"#22c55e":p.status==="failed"?"#ef4444":"#806D5C";
-                const statusLabel = p.status==="done"?"✅ 완료":p.status==="failed"?"❌ 실패":"○ 예정";
+                const statusLabel = isOtherPlan(p)?"메모":p.status==="done"?"✅ 완료":p.status==="failed"?"❌ 실패":"○ 예정";
                 return (
                   <div key={p.id} style={{display:"flex",alignItems:"center",gap:8,padding:"0.3rem 0",fontSize:"0.8rem"}}>
                     <span style={{color:statusColor,fontSize:"0.72rem",flexShrink:0}}>{statusLabel}</span>
@@ -3342,7 +3423,7 @@ function CalendarView({data,setData,onSelectDate}) {
           }
           const total=Object.values(monthSubMins).reduce((a,b)=>a+b,0)||1;
           const sorted=Object.entries(monthSubMins).sort((a,b)=>b[1]-a[1]);
-          const mp=(data.plans2||[]).filter(p=>p.date.startsWith(year+"-"+String(month+1).padStart(2,"0"))&&p.status!=="deletedLog");
+          const mp=(data.plans2||[]).filter(p=>p.date.startsWith(year+"-"+String(month+1).padStart(2,"0"))&&p.status!=="deletedLog"&&!isOtherMemo(p));
           const rate=mp.length>0?Math.round((mp.filter(p=>p.status==="done").length/mp.length)*100):null;
           return <>
             {sorted.slice(0,5).map(([sub,m])=>{
